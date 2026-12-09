@@ -4,7 +4,7 @@ version="${1:?version required}"
 repo=shiyi-log/fuwu-release-poll-test
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
-printf '%s\n' "$version" > "$out/VERSION"
+printf '%s\n' "$version" > VERSION
 git add VERSION
 git diff --cached --quiet && exit 1
 git commit -m "发布测试版本 $version"
