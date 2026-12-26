@@ -1,0 +1,80 @@
+name: Project PR CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-pr-ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Project PR CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: 检出待合并的提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 校验提交与项目内容
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # 只读校验版本、内嵌清单生成代码和附件名称，不调用发布脚本。
+          bash --noprofile --norc -n release.sh
+          python3 -I - <<'PY'
+          import ast
+          import shlex
+          from pathlib import Path
+          import re
+
+          version = Path("VERSION").read_text(encoding="ascii").strip()
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+              raise SystemExit("VERSION 应为不含 v 前缀的三段版本号")
+          source = Path("release.sh").read_text(encoding="utf-8")
+          match = re.search(r"<<'PY'\n([\s\S]+?)\nPY\n", source)
+          if not match:
+              raise SystemExit("未找到清单生成段")
+          code = match[1]
+          compile(code, "release.sh", "exec")
+          module = ast.parse(code)
+          manifest = next(n.value for n in module.body if isinstance(n, ast.Assign)
+                          and any(isinstance(t, ast.Name) and t.id == "manifest" for t in n.targets))
+          fields = {k.value for k in manifest.keys if isinstance(k, ast.Constant)}
+          if not {"repository", "version", "tag", "revision", "releaseId", "assets", "schemaVersion"} <= fields:
+              raise SystemExit("发布清单缺少必要字段")
+          required = {"package.tar.gz", "SHA256SUMS", "manifest.json"}
+          if any(name not in code for name in required):
+              raise SystemExit("缺少生成附件的步骤")
+
+          def verify_commands(script):
+              commands = []
+              for line in script.replace(chr(92) + chr(10), " ").splitlines():
+                  if re.match(r"^\s*gh\s+release\s+create(?:\s|$)", line):
+                      commands.append(shlex.split(line, comments=True))
+              if not commands:
+                  raise ValueError("找不到发布命令")
+              for command in commands:
+                  paths = {Path(arg).name for arg in command[3:] if arg.startswith(("$out/", "${out}/"))}
+                  if not required <= paths:
+                      raise ValueError("发布命令缺少必要附件")
+
+          good = "gh release create v1 $out/manifest.json $out/package.tar.gz $out/SHA256SUMS"
+          bad = "gh release create v1 $out/manifest.json"
+          verify_commands(good + "\n" + good)
+          for sample in ("", bad + "\n" + good, good + "\n" + bad):
+              try:
+                  verify_commands(sample)
+              except ValueError:
+                  continue
+              raise SystemExit("未拒绝不完整的发布命令")
+          verify_commands(source)
+          PY
